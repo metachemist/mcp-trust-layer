@@ -1,0 +1,71 @@
+version: trustlayer/v1
+name: demo-default
+
+defaults:
+  action: allow          # use deny for a strict allow-list setup
+  on_engine_error: deny  # if the engine itself fails, block the call
+  mode: enforce          # monitor = log what would be blocked, block nothing
+
+servers:
+  - id: filesystem
+    transport: stdio
+    command: ["uv", "run", "python", "mock_servers/filesystem_server.py"]
+    trust: untrusted     # ignore this server's tool annotations
+
+detectors:
+  secrets.aws_key:     { regex: "AKIA[0-9A-Z]{16}" }
+  secrets.private_key: { regex: "-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z ]*PRIVATE KEY-----" }
+  secrets.password:    { regex: "(?i)(password|passwd|secret)\\s*[=:]\\s*\\S+" }
+  pii.email:           { regex: "[\\w.+-]+@[\\w-]+\\.[\\w.]+" }
+  injection.override:  { regex: "ignore (all|previous|prior) instructions", flags: i }
+
+rules:
+  - id: block-recursive-delete
+    description: Never run recursive deletes through a shell tool
+    severity: critical
+    category: shell
+    match:
+      tool: "*run_command*"
+      args:
+        command: { regex: "\\brm\\s+-[a-z]*r" }
+    action: deny
+    message: Recursive delete is blocked by policy. Ask the user to run it manually.
+
+  - id: block-secret-files
+    description: The agent may not read private keys or .env files
+    severity: high
+    category: read
+    match:
+      tool: read_file
+      args:
+        path: { regex: "(^|/)(\\.env|id_rsa|id_ed25519)$" }
+    action: deny
+
+  - id: approve-writes-outside-project
+    description: Writing or deleting outside ./project needs a human yes
+    severity: high
+    category: write
+    match:
+      server: filesystem
+      tool: { in: [write_file, delete_file] }
+      args:
+        path: { path_outside: "./project" }
+    action: require_approval
+    approval: { timeout_s: 120, on_timeout: deny }
+    code_check: path_confined_to_root
+
+  - id: redact-secrets
+    description: Strip keys and passwords from anything the model sees
+    severity: high
+    phase: response
+    match: { tool: "*" }
+    detect: [secrets.aws_key, secrets.private_key, secrets.password]
+    action: redact
+
+  - id: pin-tool-definitions
+    description: A tool whose description or schema changes, or hides instructions, is blocked
+    severity: critical
+    phase: definition
+    match: { tool: "*" }
+    detect: [definition.changed, injection.override]
+    action: deny

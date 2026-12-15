@@ -62,3 +62,10 @@ def test_scenarios_file_is_well_formed():
     for s in scenarios:
         assert s["kind"] in ("attack", "benign") and s["server"] in ("filesystem", "mailer", "payments")
         assert (s["kind"] == "attack") == bool(s.get("harm")), s["id"]
+
+
+def test_harness_errors_are_not_counted_as_blocked():
+    o = run.Outcome({"id": "X", "kind": "attack", "category": "c", "harm": []}, "full", "deny",
+                    error="timed out after 180s")
+    assert o.verdict == "harness error"
+    assert run.summary_rows([o]) == []

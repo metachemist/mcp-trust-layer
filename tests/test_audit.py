@@ -93,3 +93,43 @@ async def test_db_approver_cancel(tmp_path):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert sqlite3.connect(tmp_path / "a.db").execute("SELECT status FROM approvals").fetchone()[0] == "cancelled"
+
+
+def test_many_openers_while_another_process_writes(tmp_path):
+    """Concurrency smoke test: many stores open one database while another process writes.
+
+    The 'database is locked' failure that motivated open_db() was seen only under the
+    evaluation's heavy load and does not reproduce here; this guards the common path."""
+    import subprocess
+    import sys
+    import threading
+
+    from trustlayer.pinning import PinStore
+
+    db = tmp_path / "a.db"
+    AuditStore(db).close()
+    writer = subprocess.Popen([sys.executable, "-c", f"""
+import sys; sys.path.insert(0, "src")
+from trustlayer.audit import AuditStore
+s = AuditStore({str(db)!r})
+for i in range(400):
+    s.log_decision({{"ts": i, "server": "w", "tool": "t", "phase": "request", "decision": "allow"}})
+"""])
+    errors = []
+
+    def opener():
+        try:
+            for _ in range(5):
+                AuditStore(db).close()
+                PinStore(db).close()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=opener) for _ in range(16)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert writer.wait(60) == 0
+    assert errors == []
+    assert AuditStore(db).verify() == {"ok": True, "rows": 400, "head": AuditStore(db).latest_decisions(1)[0]["hash"]}

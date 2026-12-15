@@ -165,6 +165,10 @@ class Detector(_Strict):
     regex: str
     flags: str = ""
     description: str | None = None
+    # Extra views of the text to scan, for secrets an agent might disguise:
+    #   base64: decode base64-looking tokens and scan the decoded text
+    #   joined: scan the text with all whitespace removed (a key split across lines)
+    decode: list[Literal["base64", "joined"]] = Field(default_factory=list)
 
     _compiled: re.Pattern[str] | None = None
 

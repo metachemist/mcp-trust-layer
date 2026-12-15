@@ -49,10 +49,10 @@ def tool_digest(tool: dict[str, Any]) -> str:
 
 class PinStore:
     def __init__(self, path: str | Path) -> None:
+        from .audit import open_db
+
         self._lock = threading.Lock()
-        self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
-        self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.executescript(SCHEMA)
+        self._db = open_db(path, SCHEMA)
 
     def check(self, server: str, tool: dict[str, Any]) -> PinStatus:
         """Compare a listed tool with its pin; pin it on first sight (trust on first use)."""

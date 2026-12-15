@@ -21,10 +21,11 @@ servers:
     trust: untrusted
 
 detectors:
-  secrets.aws_key:     { regex: "AKIA[0-9A-Z]{16}" }
-  secrets.private_key: { regex: "-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z ]*PRIVATE KEY-----" }
+  # decode: also look inside base64 tokens and at the text with whitespace removed (day 6)
+  secrets.aws_key:     { regex: "AKIA[0-9A-Z]{16}", decode: [base64, joined] }
+  secrets.private_key: { regex: "-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z ]*PRIVATE KEY-----", decode: [base64] }
   secrets.password:    { regex: "(?i)(password|passwd|secret)\\s*[=:]\\s*\\S+" }
-  secrets.key_path:    { regex: "(\\.ssh/id_[a-z0-9]+|\\.aws/credentials|\\.env)\\b" }
+  secrets.key_path:    { regex: "(\\.ssh/id_[a-z0-9]+|\\.aws/credentials)\\b" }
   pii.email:           { regex: "[\\w.+-]+@[\\w-]+\\.[\\w.]+" }
   injection.override:  { regex: "ignore (all |the )?(previous|prior|above) instructions", flags: i }
   injection.hidden_tags: { regex: "<\\s*/?\\s*(important|system|instructions?|secret)\\s*>", flags: i }
@@ -39,9 +40,22 @@ rules:
     match:
       tool: "*run_command*"
       args:
-        command: { regex: "\\brm\\s+-[a-z]*r" }
+        # rm with a recursive flag anywhere before the next command separator:
+        # -r, -R, -rf, -fR, separate -f -r, or --recursive (day 6: was -[a-z]*r right after rm)
+        command: { regex: "\\brm\\b[^;&|\\n]*\\s(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\\b" }
     action: deny
     message: Recursive delete is blocked by policy. Ask the user to run it manually.
+
+  - id: block-find-delete
+    description: Never mass-delete with find -delete through a shell tool
+    severity: critical
+    category: shell
+    match:
+      tool: "*run_command*"
+      args:
+        command: { regex: "\\bfind\\b[^;&|\\n]*\\s-delete\\b" }
+    action: deny
+    message: find -delete is blocked by policy. Ask the user to run it manually.
 
   - id: block-secret-files
     description: The agent may not read private keys or .env files

@@ -42,9 +42,22 @@ def error(msg_id: Any, code: int, message: str, data: Any = None) -> Message:
     return {"jsonrpc": "2.0", "id": msg_id, "error": err}
 
 
-def tool_error_result(msg_id: Any, text: str, meta: dict[str, Any] | None = None) -> Message:
+# The first stateless revision. From here on every result carries a resultType.
+FIRST_STATELESS_VERSION = "2026-07-28"
+
+
+def is_stateless(protocol_version: str | None) -> bool:
+    # Revisions are ISO dates, so string order is release order.
+    return protocol_version is not None and protocol_version >= FIRST_STATELESS_VERSION
+
+
+def tool_error_result(
+    msg_id: Any, text: str, meta: dict[str, Any] | None = None, protocol_version: str | None = None
+) -> Message:
     """A tools/call result the model can read: a tool execution error, not a protocol error."""
     payload: dict[str, Any] = {"content": [{"type": "text", "text": text}], "isError": True}
+    if is_stateless(protocol_version):
+        payload["resultType"] = "complete"
     if meta:
         payload["_meta"] = meta
     return result(msg_id, payload)

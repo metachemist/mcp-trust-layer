@@ -86,12 +86,13 @@ def _run(args: argparse.Namespace) -> int:
             print(f"[trustlayer] refusing to start, invalid policy: {exc}", file=sys.stderr)
             return 2
         server_id = args.server_id or (policy.servers[0].id if len(policy.servers) == 1 else server_id)
-        try:
-            from .engine import PolicyInterceptor  # added on day 2
-        except ImportError:
-            logging.getLogger("trustlayer").warning("policy engine not built yet; passthrough only")
-        else:
-            interceptor = PolicyInterceptor(policy)
+        from .engine import PolicyInterceptor
+
+        interceptor = PolicyInterceptor(policy)
+        logging.getLogger("trustlayer").info(
+            "enforcing policy %s (%s) on server %s, mode %s",
+            policy.name, policy.digest[:19], server_id, policy.defaults.mode,
+        )
 
     audit = AuditStore(args.db, record_messages=args.log_messages)
     try:

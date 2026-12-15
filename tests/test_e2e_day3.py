@@ -12,7 +12,7 @@ KEY = "AKIAIOSFODNN7EXAMPLE"
 def proxied(server, tmp_path, **env):
     return StdioServerParameters(
         command=sys.executable,
-        args=["-m", "trustlayer.cli", "run", "--policy", "policies/demo.yaml", "--db", str(tmp_path / "audit.db"),
+        args=["-m", "trustlayer.cli", "run", "--policy", "policies/demo.yaml", "--approval", "none", "--db", str(tmp_path / "audit.db"),
               "--", sys.executable, f"mock_servers/{server}_server.py"],
         env={"PATH": os.environ["PATH"], "SIDE_EFFECTS_LOG": str(tmp_path / "fx.jsonl"), **env},
     )

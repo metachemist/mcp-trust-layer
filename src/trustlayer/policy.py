@@ -192,6 +192,10 @@ class Defaults(_Strict):
     on_engine_error: Literal["deny", "allow"] = "deny"
     # monitor: decide and log, but forward everything (for tuning false positives).
     mode: Literal["enforce", "monitor"] = "enforce"
+    # Detectors applied to arguments before they are logged or shown to an approver.
+    # Default: every detector named "secrets.*". Personal data such as an email
+    # recipient stays visible, because the human deciding needs to see it.
+    log_redact: list[str] | None = None
 
 
 class Policy(_Strict):
@@ -214,10 +218,19 @@ class Policy(_Strict):
             for name in rule.detect:
                 if name not in self.detectors and name not in BUILTIN_DETECTORS:
                     raise ValueError(f"rule {rule.id!r} uses undefined detector {name!r}")
+        for name in self.defaults.log_redact or []:
+            if name not in self.detectors:
+                raise ValueError(f"defaults.log_redact names undefined detector {name!r}")
         ids = [s.id for s in self.servers]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate server id")
         return self
+
+    def log_detectors(self) -> dict[str, Detector]:
+        names = self.defaults.log_redact
+        if names is None:
+            return {n: d for n, d in self.detectors.items() if n.startswith("secrets.")}
+        return {n: self.detectors[n] for n in names}
 
     def server(self, server_id: str) -> Server | None:
         return next((s for s in self.servers if s.id == server_id), None)

@@ -331,9 +331,17 @@ def deny_message(rule: Rule) -> str:
 
 
 class Approver(Protocol):
-    """A channel that asks a human. Returns True (approve), False (deny) or None (no answer)."""
+    """A channel that asks a human about one held call.
 
-    async def ask(self, call: Call, decision: Decision, ctx: ProxyContext) -> bool | None: ...
+    ``summary`` is safe to show and store (arguments already redacted). Returns
+    True (approve) or False (deny); raises ``TimeoutError`` when nobody answers
+    within ``timeout_s``. The approver owns that deadline so that "too late"
+    and "approved" can never both be recorded for the same call.
+    """
+
+    channel: str
+
+    async def ask(self, summary: dict[str, Any], timeout_s: float) -> bool: ...
 
 
 DecisionSink = Callable[[dict[str, Any]], None]
@@ -361,10 +369,16 @@ class PolicyInterceptor:
         self.tools: dict[str, dict[str, dict[str, Any]]] = {}
         # server id -> tool name -> the definition-phase decision that disabled it
         self.blocked: dict[str, dict[str, Decision]] = {}
+        # request id -> task holding that call for approval (so a client cancel can end it)
+        self._holds: dict[Any, asyncio.Task[Any]] = {}
 
     # ---------------------------------------------------------- client side
 
     async def on_client_message(self, msg: jsonrpc.Message, ctx: ProxyContext) -> None:
+        if msg.get("method") == "notifications/cancelled":
+            held = self._holds.get((msg.get("params") or {}).get("requestId"))
+            if held is not None:
+                held.cancel()  # the client gave up on a call that is waiting for approval
         if jsonrpc.kind(msg) != "request" or msg.get("method") not in GUARDED_METHODS:
             await ctx.to_server(msg)
             return
@@ -391,7 +405,9 @@ class PolicyInterceptor:
             await self._refuse(msg, ctx, decision.reason, decision)
         elif decision.action == "require_approval":
             # Hold in the background so other traffic keeps flowing while a human decides.
-            ctx.spawn(self._hold(msg, call, decision, ctx, started))
+            task = ctx.spawn(self._hold(msg, call, decision, ctx, started))
+            self._holds[msg["id"]] = task
+            task.add_done_callback(lambda _t, i=msg["id"]: self._holds.pop(i, None))
         else:
             self._record(call, decision, ctx, proxy_ms)
             self.engine.charge(decision)
@@ -404,28 +420,40 @@ class PolicyInterceptor:
         assert rule is not None and rule.approval is not None
         approval: dict[str, Any] = {"timeout_s": rule.approval.timeout_s}
         wait_start = time.perf_counter()
+        answer = False
         if self.approver is None:
-            answer: bool | None = False
             approval.update(channel="none", result="no_channel")
         else:
+            approval["channel"] = getattr(self.approver, "channel", type(self.approver).__name__)
+            summary = self._summary(call, decision, ctx)
             try:
-                answer = await asyncio.wait_for(
-                    self.approver.ask(call, decision, ctx), timeout=rule.approval.timeout_s
-                )
-                approval.update(result={True: "approved", False: "denied", None: "no_answer"}[answer])
-            except asyncio.TimeoutError:
+                # The approver enforces timeout_s itself; the outer bound only guards
+                # against an approver that hangs.
+                answer = bool(await asyncio.wait_for(
+                    self.approver.ask(summary, rule.approval.timeout_s),
+                    timeout=rule.approval.timeout_s + 5,
+                ))
+                approval.update(result="approved" if answer else "denied")
+            except (asyncio.TimeoutError, TimeoutError):
                 answer = rule.approval.on_timeout == "allow"
                 approval.update(result=f"timeout_{rule.approval.on_timeout}")
+            except asyncio.CancelledError:
+                # The client cancelled the request (or the proxy is stopping). The
+                # spec says not to answer a cancelled request; just record it.
+                approval.update(result="cancelled",
+                                wait_ms=round((time.perf_counter() - wait_start) * 1000, 1))
+                self._record(call, decision, ctx, 0.0, approval=approval, final_action="deny")
+                ctx.pending_from_client.pop(msg["id"], None)
+                return
             except Exception as exc:  # the approval channel broke: treat as no
                 log.exception("approval channel failed")
-                answer = False
                 approval.update(result="error", error=str(exc))
-            approval["channel"] = getattr(self.approver, "channel", type(self.approver).__name__)
         approval["wait_ms"] = round((time.perf_counter() - wait_start) * 1000, 1)
         proxy_ms = (time.perf_counter() - started) * 1000 - approval["wait_ms"]
 
         if answer:
-            self._record(call, decision, ctx, proxy_ms, approval=approval)
+            outcome: Action = "redact" if decision.forward_args is not None else "allow"
+            self._record(call, decision, ctx, proxy_ms, approval=approval, final_action=outcome)
             self.engine.charge(decision)
             await ctx.to_server(self._rewrite(msg, decision))
         else:
@@ -440,6 +468,22 @@ class PolicyInterceptor:
                 reason = f"Blocked by policy rule {rule.id}: a human reviewer denied this call."
             self._record(call, decision, ctx, proxy_ms, approval=approval, final_action="deny")
             await self._refuse(msg, ctx, reason, decision)
+
+    def _summary(self, call: Call, decision: Decision, ctx: ProxyContext) -> dict[str, Any]:
+        """What a human approver sees: never raw secrets."""
+        rule = decision.deciding_rule
+        args, _ = redact(decision.forward_args or call.args, self.policy.log_detectors())
+        return {
+            "server": call.server_id,
+            "tool": call.name,
+            "method": call.method,
+            "args_redacted": args,
+            "rules": decision.rule_ids,
+            "rule": rule.id if rule else None,
+            "severity": rule.severity if rule else None,
+            "reason": decision.reason,
+            "client": ctx.client_info,
+        }
 
     async def _refuse(
         self, msg: jsonrpc.Message, ctx: ProxyContext, reason: str, decision: Decision
@@ -568,7 +612,7 @@ class PolicyInterceptor:
         extra: dict[str, Any] | None = None,
     ) -> None:
         action = final_action or decision.action
-        args_redacted, _ = redact(call.args, self.policy.detectors)
+        args_redacted, _ = redact(call.args, self.policy.log_detectors())
         record: dict[str, Any] = {
             "ts": time.time(),
             "phase": phase,

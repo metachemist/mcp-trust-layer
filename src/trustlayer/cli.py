@@ -29,11 +29,25 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also record every raw message (debug only: raw messages may contain secrets)",
     )
+    run.add_argument(
+        "--approval",
+        choices=["dashboard", "none"],
+        default="dashboard",
+        help="where require_approval calls wait: the dashboard (default) or nowhere (deny at once)",
+    )
     run.add_argument("-v", "--verbose", action="store_true", help="debug logging on stderr")
     run.add_argument("server_command", nargs=argparse.REMAINDER, help="-- <server command>")
 
     check = sub.add_parser("check", help="validate a policy file and print a summary")
     check.add_argument("policy")
+
+    dash = sub.add_parser("dashboard", help="live feed and approvals in the browser")
+    dash.add_argument("--db", default=os.environ.get("TRUSTLAYER_DB", "trustlayer.db"))
+    dash.add_argument("--port", type=int, default=7420)
+    dash.add_argument("--host", default="127.0.0.1", help="bind address (keep it on loopback)")
+
+    verify = sub.add_parser("verify", help="check the audit log hash chain")
+    verify.add_argument("--db", default=os.environ.get("TRUSTLAYER_DB", "trustlayer.db"))
 
     pins = sub.add_parser("pins", help="list, approve or reset pinned tool definitions")
     pins.add_argument("--db", default=os.environ.get("TRUSTLAYER_DB", "trustlayer.db"))
@@ -58,7 +72,26 @@ def main(argv: list[str] | None = None) -> int:
         return _check(args.policy)
     if args.command == "pins":
         return _pins(args)
+    if args.command == "dashboard":
+        from .dashboard import serve
+
+        serve(args.db, args.host, args.port)
+        return 0
+    if args.command == "verify":
+        return _verify(args.db)
     return _run(args)
+
+
+def _verify(db: str) -> int:
+    from .audit import AuditStore
+
+    result = AuditStore(db).verify()
+    if result["ok"]:
+        print(f"audit chain OK: {result['rows']} records, head {result['head']}")
+        return 0
+    print(f"audit chain BROKEN at record {result['bad_seq']}: {result['problem']} "
+          f"({result['rows']} records before it verify)")
+    return 1
 
 
 def _server_for_command(policy, command: list[str]) -> str | None:
@@ -133,6 +166,7 @@ def _run(args: argparse.Namespace) -> int:
         print("usage: trustlayer run [--policy FILE] -- <server command> [args...]", file=sys.stderr)
         return 2
 
+    audit = AuditStore(args.db, record_messages=args.log_messages)
     interceptor: Interceptor = Passthrough()
     server_id = args.server_id or os.path.basename(command[-1])
     if args.policy:
@@ -150,16 +184,21 @@ def _run(args: argparse.Namespace) -> int:
                 "(pass --server-id to pick one of: %s)",
                 server_id, ", ".join(s.id for s in policy.servers),
             )
+        from .approvals import DbApprover
         from .engine import PolicyInterceptor
         from .pinning import PinStore
 
-        interceptor = PolicyInterceptor(policy, pins=PinStore(args.db))
+        interceptor = PolicyInterceptor(
+            policy,
+            approver=DbApprover(audit) if args.approval == "dashboard" else None,
+            on_decision=audit.log_decision,
+            pins=PinStore(args.db),
+        )
         logging.getLogger("trustlayer").info(
             "enforcing policy %s (%s) on server %s, mode %s",
             policy.name, policy.digest[:19], server_id, policy.defaults.mode,
         )
 
-    audit = AuditStore(args.db, record_messages=args.log_messages)
     try:
         return asyncio.run(StdioProxy(command, interceptor, server_id, audit).run())
     finally:

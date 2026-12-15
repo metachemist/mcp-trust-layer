@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MCP Trust Layer</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1b1f24; --muted: #5d6673; --line: #e3e6ea;
+    --allow: #1a7f37; --allow-bg: #e6f4ea;
+    --deny: #c62828; --deny-bg: #fdecea;
+    --approve: #9a6700; --approve-bg: #fff4d6;
+    --redact: #6639ba; --redact-bg: #f0ebfa;
+    --accent: #0b57d0;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1216; --panel: #171b21; --text: #e6e9ed; --muted: #9aa4b1; --line: #2a3038;
+      --allow: #57c46f; --allow-bg: #17301f; --deny: #ff7b72; --deny-bg: #3a1d1d;
+      --approve: #e3b341; --approve-bg: #3a2f12; --redact: #b392f0; --redact-bg: #2a2140;
+      --accent: #7aa7ff;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: 16px; padding: 14px 24px; background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 2; }
+  header h1 { font-size: 16px; margin: 0; font-weight: 650; }
+  .live { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .live.on .dot { background: var(--allow); box-shadow: 0 0 0 3px var(--allow-bg); }
+  .chain { margin-left: auto; font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); cursor: pointer; background: none; font-family: inherit; }
+  .chain.ok { color: var(--allow); border-color: var(--allow); }
+  .chain.bad { color: var(--deny); border-color: var(--deny); font-weight: 600; }
+  main { max-width: 1240px; margin: 0 auto; padding: 20px 24px 60px; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 20px; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .stat .n { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .stat .l { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  .stat.allow .n { color: var(--allow); } .stat.deny .n { color: var(--deny); }
+  .stat.require_approval .n { color: var(--approve); } .stat.redact .n { color: var(--redact); }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 24px 0 10px; font-weight: 600; }
+  #approvals-section { display: none; }
+  #approvals-section.has { display: block; }
+  .card { background: var(--panel); border: 1px solid var(--approve); border-left-width: 4px; border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; display: grid; grid-template-columns: 1fr auto; gap: 8px 20px; }
+  .card .what { font-size: 15px; font-weight: 600; }
+  .card .what code { font-family: var(--mono); font-size: 14px; }
+  .card .why { color: var(--muted); }
+  .card pre { grid-column: 1 / -1; margin: 0; }
+  .card .actions { display: flex; flex-direction: column; gap: 8px; align-items: stretch; grid-row: 1 / span 2; grid-column: 2; }
+  .card .timer { font-size: 12px; color: var(--muted); text-align: center; font-variant-numeric: tabular-nums; }
+  button.act { border: 0; border-radius: 8px; padding: 9px 22px; font: 600 14px system-ui, sans-serif; cursor: pointer; }
+  button.act:disabled { opacity: .5; cursor: default; }
+  .approve { background: var(--allow); color: #fff; }
+  .deny-btn { background: var(--deny-bg); color: var(--deny); }
+  pre { font-family: var(--mono); font-size: 12.5px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; overflow: auto; max-height: 280px; white-space: pre-wrap; word-break: break-word; }
+  .toolbar { display: flex; gap: 10px; align-items: center; margin-bottom: 10px; }
+  .toolbar input, .toolbar select { font: inherit; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--text); }
+  .toolbar input { flex: 1; max-width: 340px; }
+  .toolbar .count { margin-left: auto; color: var(--muted); font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+  td { padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr.row { cursor: pointer; }
+  tr.row:hover td { background: var(--bg); }
+  tr.fresh td { animation: flash 1.2s ease-out; }
+  @keyframes flash { from { background: var(--approve-bg); } to { background: transparent; } }
+  td.time, td.ms { font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
+  td.ms { text-align: right; }
+  td.tool { font-family: var(--mono); font-size: 13px; }
+  td.rules { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .pill.allow { background: var(--allow-bg); color: var(--allow); }
+  .pill.deny { background: var(--deny-bg); color: var(--deny); }
+  .pill.require_approval { background: var(--approve-bg); color: var(--approve); }
+  .pill.redact { background: var(--redact-bg); color: var(--redact); }
+  .tag { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; margin-left: 6px; }
+  tr.detail td { background: var(--bg); }
+  .kv { display: grid; grid-template-columns: 140px 1fr; gap: 4px 12px; margin-bottom: 10px; }
+  .kv .k { color: var(--muted); }
+  .kv .v { font-family: var(--mono); font-size: 12.5px; word-break: break-all; }
+  .empty { text-align: center; color: var(--muted); padding: 40px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>MCP Trust Layer</h1>
+  <span class="live" id="live"><span class="dot"></span><span id="live-text">connecting</span></span>
+  <button class="chain" id="chain" title="Recompute the audit log hash chain">audit chain: checking</button>
+</header>
+<main>
+  <div class="stats">
+    <div class="stat allow"><div class="n" id="n-allow">0</div><div class="l">Allowed</div></div>
+    <div class="stat redact"><div class="n" id="n-redact">0</div><div class="l">Redacted</div></div>
+    <div class="stat require_approval"><div class="n" id="n-require_approval">0</div><div class="l">Held for approval</div></div>
+    <div class="stat deny"><div class="n" id="n-deny">0</div><div class="l">Blocked</div></div>
+  </div>
+
+  <section id="approvals-section">
+    <h2>Waiting for your approval</h2>
+    <div id="approvals"></div>
+  </section>
+
+  <h2>Live feed</h2>
+  <div class="toolbar">
+    <input id="filter" type="search" placeholder="Filter by server, tool or rule">
+    <select id="decision-filter">
+      <option value="">All decisions</option>
+      <option value="deny">Blocked</option>
+      <option value="require_approval">Approval</option>
+      <option value="redact">Redacted</option>
+      <option value="allow">Allowed</option>
+    </select>
+    <span class="count" id="count"></span>
+  </div>
+  <table>
+    <thead><tr><th>Time</th><th>Server</th><th>Tool</th><th>Decision</th><th>Rules</th><th style="text-align:right">Proxy ms</th></tr></thead>
+    <tbody id="feed"><tr><td colspan="6" class="empty">No decisions yet. Calls appear here as they happen.</td></tr></tbody>
+  </table>
+</main>
+
+<script>
+"use strict";
+// Everything shown here comes from tool calls an attacker may control, so it is
+// only ever inserted with textContent, never innerHTML.
+const TOKEN = "__TOKEN__";
+const LABEL = { allow: "Allowed", deny: "Blocked", redact: "Redacted", require_approval: "Approval" };
+const rows = [];          // decisions, oldest first
+const counts = { allow: 0, deny: 0, redact: 0, require_approval: 0 };
+let lastSeq = 0, openSeq = null, pending = [];
+
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") el.className = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v);
+  }
+  for (const c of children) if (c != null) el.append(c instanceof Node ? c : String(c));
+  return el;
+}
+const fmtTime = ts => new Date(ts * 1000).toLocaleTimeString([], { hour12: false });
+const pretty = v => JSON.stringify(v, null, 2);
+
+function countRow(r) {
+  if (r.phase !== "request") { if (r.decision === "redact") counts.redact++; return; }
+  const key = r.policy_decision === "require_approval" ? "require_approval" : r.decision;
+  if (key in counts) counts[key]++;
+}
+
+function renderCounts() {
+  // "Held for approval" counts finished holds plus the ones waiting right now.
+  for (const k of Object.keys(counts))
+    document.getElementById("n-" + k).textContent = counts[k] + (k === "require_approval" ? pending.length : 0);
+}
+
+function matches(r) {
+  const q = document.getElementById("filter").value.trim().toLowerCase();
+  const d = document.getElementById("decision-filter").value;
+  if (d && r.decision !== d && !(d === "require_approval" && r.policy_decision === "require_approval")) return false;
+  if (!q) return true;
+  return [r.server, r.tool, ...(r.rules || [])].some(s => String(s).toLowerCase().includes(q));
+}
+
+function rowEl(r, fresh) {
+  const tags = [];
+  if (r.phase && r.phase !== "request") tags.push(h("span", { class: "tag" }, r.phase));
+  if (r.approval) tags.push(h("span", { class: "tag" }, "human: " + r.approval.result));
+  if (r.enforced === false) tags.push(h("span", { class: "tag" }, "monitor"));
+  return h("tr", { class: "row" + (fresh ? " fresh" : ""), onclick: () => { openSeq = openSeq === r.seq ? null : r.seq; renderFeed(); } },
+    h("td", { class: "time" }, fmtTime(r.ts)),
+    h("td", {}, r.server),
+    h("td", { class: "tool" }, r.tool, ...tags),
+    h("td", {}, h("span", { class: "pill " + r.decision }, LABEL[r.decision] || r.decision)),
+    h("td", { class: "rules" }, (r.rules || []).join(", ")),
+    h("td", { class: "ms" }, r.latency_ms && r.latency_ms.proxy != null ? r.latency_ms.proxy.toFixed(2) : ""));
+}
+
+function detailEl(r) {
+  const kv = h("div", { class: "kv" });
+  const add = (k, v) => { if (v != null && v !== "" && !(Array.isArray(v) && !v.length)) kv.append(h("div", { class: "k" }, k), h("div", { class: "v" }, typeof v === "string" ? v : JSON.stringify(v))); };
+  add("Reason", r.reason);
+  add("Phase", r.phase);
+  add("Policy said", r.policy_decision);
+  add("Approval", r.approval);
+  add("Redactions", r.redactions && Object.keys(r.redactions).length ? r.redactions : null);
+  add("Client", r.client ? `${r.client.name} ${r.client.version || ""}` : null);
+  add("Protocol", r.protocol_version);
+  add("Args SHA-256", r.args_sha256);
+  add("Record hash", r.hash);
+  add("Policy", r.policy_version);
+  return h("tr", { class: "detail" }, h("td", { colspan: "6" }, kv, h("pre", {}, pretty(r.args_redacted))));
+}
+
+function renderFeed(freshSeqs) {
+  const tbody = document.getElementById("feed");
+  const visible = rows.filter(matches).slice(-300).reverse();
+  tbody.replaceChildren();
+  if (!visible.length) tbody.append(h("tr", {}, h("td", { colspan: "6", class: "empty" }, rows.length ? "Nothing matches the filter." : "No decisions yet. Calls appear here as they happen.")));
+  for (const r of visible) {
+    tbody.append(rowEl(r, freshSeqs && freshSeqs.has(r.seq)));
+    if (r.seq === openSeq) tbody.append(detailEl(r));
+  }
+  document.getElementById("count").textContent = `${visible.length} of ${rows.length}`;
+}
+
+function addDecisions(list) {
+  const fresh = new Set();
+  for (const r of list) {
+    if (r.seq <= lastSeq) continue;
+    lastSeq = r.seq; rows.push(r); countRow(r); fresh.add(r.seq);
+  }
+  if (fresh.size) { renderCounts(); renderFeed(fresh); scheduleChainCheck(); }
+}
+
+let chainTimer = null;
+function scheduleChainCheck() {  // re-verify shortly after a burst of new rows
+  clearTimeout(chainTimer);
+  chainTimer = setTimeout(checkChain, 600);
+}
+
+async function decide(id, approve, card) {
+  for (const b of card.querySelectorAll("button")) b.disabled = true;
+  const res = await fetch("/api/approvals/" + encodeURIComponent(id), {
+    method: "POST", headers: { "Content-Type": "application/json", "X-Trustlayer-Token": TOKEN },
+    body: JSON.stringify({ approve }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    card.querySelector(".timer").textContent = err.error || "failed";
+  }
+}
+
+function renderApprovals() {
+  const box = document.getElementById("approvals");
+  box.replaceChildren();
+  document.getElementById("approvals-section").classList.toggle("has", pending.length > 0);
+  document.title = pending.length ? `(${pending.length}) approval needed · MCP Trust Layer` : "MCP Trust Layer";
+  for (const p of pending) {
+    const timer = h("div", { class: "timer" });
+    const card = h("div", { class: "card" },
+      h("div", {}, h("div", { class: "what" }, p.server, " / ", h("code", {}, p.tool)),
+        h("div", { class: "why" }, p.reason || p.rule, p.severity ? ` · ${p.severity}` : "")),
+      h("div", { class: "actions" },
+        h("button", { class: "act approve", onclick: () => decide(p.id, true, card) }, "Approve"),
+        h("button", { class: "act deny-btn", onclick: () => decide(p.id, false, card) }, "Deny"),
+        timer),
+      h("pre", {}, pretty(p.args_redacted)));
+    card.dataset.expires = p.expires;
+    card._timer = timer;
+    box.append(card);
+  }
+  tickTimers();
+}
+
+function tickTimers() {
+  for (const card of document.querySelectorAll(".card")) {
+    if (card.querySelector("button:disabled")) continue;
+    const left = Math.max(0, Math.round(card.dataset.expires - Date.now() / 1000));
+    card._timer.textContent = left ? `${left}s left` : "expired";
+  }
+}
+setInterval(tickTimers, 1000);
+
+async function checkChain() {
+  const el = document.getElementById("chain");
+  const v = await (await fetch("/api/verify")).json();
+  el.className = "chain " + (v.ok ? "ok" : "bad");
+  el.textContent = v.ok ? `audit chain verified · ${v.rows} records` : `audit chain BROKEN at record ${v.bad_seq}`;
+  el.title = v.ok ? "head " + v.head : v.problem;
+}
+document.getElementById("chain").addEventListener("click", checkChain);
+
+function connect() {
+  const live = document.getElementById("live");
+  const es = new EventSource("/api/stream?after=" + lastSeq);
+  es.onopen = () => { live.classList.add("on"); document.getElementById("live-text").textContent = "live"; };
+  es.onerror = () => { live.classList.remove("on"); document.getElementById("live-text").textContent = "reconnecting"; };
+  es.addEventListener("decision", e => addDecisions([JSON.parse(e.data)]));
+  es.addEventListener("approvals", e => {
+    const before = new Set(pending.map(p => p.id));
+    pending = JSON.parse(e.data);
+    renderApprovals();
+    renderCounts();
+    if (pending.some(p => !before.has(p.id)) && "Notification" in window && Notification.permission === "granted")
+      new Notification("MCP Trust Layer: approval needed", { body: pending.map(p => `${p.server}/${p.tool}`).join(", ") });
+  });
+}
+
+document.getElementById("filter").addEventListener("input", () => renderFeed());
+document.getElementById("decision-filter").addEventListener("change", () => renderFeed());
+if ("Notification" in window && Notification.permission === "default") document.addEventListener("click", () => Notification.requestPermission(), { once: true });
+
+(async () => {
+  addDecisions(await (await fetch("/api/decisions")).json());
+  connect();
+  checkChain();
+  setInterval(checkChain, 15000);
+})();
+</script>
+</body>
+</html>

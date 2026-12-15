@@ -8,6 +8,7 @@ forward a rewritten copy, answer the client itself, or drop the message.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Coroutine, Protocol
@@ -34,7 +35,7 @@ class ProxyContext:
     to_server: Send
     to_client: Send
     # Run a coroutine in the background, e.g. a call held for human approval.
-    spawn: Callable[[Coroutine[Any, Any, Any]], None]
+    spawn: Callable[[Coroutine[Any, Any, Any]], "asyncio.Task[Any]"]
     # Requests the client sent that the server has not answered yet, by id.
     pending_from_client: dict[Any, PendingRequest] = field(default_factory=dict)
     # Requests the server sent to the client (pre-2026 sampling, elicitation, roots).

@@ -92,12 +92,13 @@ class StdioProxy:
 
     # ------------------------------------------------------------------ pumps
 
-    def _spawn(self, coro: Any) -> None:
+    def _spawn(self, coro: Any) -> asyncio.Task[Any]:
         """Run a handler without blocking the pump (e.g. a call held for approval)."""
         task = asyncio.create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         task.add_done_callback(_log_task_error)
+        return task
 
     @staticmethod
     def _decode(line: bytes) -> list[Any] | None:

@@ -13,7 +13,7 @@ async def test_demo_policy_enforced(tmp_path, monkeypatch, mode):
     monkeypatch.setenv("SIDE_EFFECTS_LOG", str(side_effects))
     params = StdioServerParameters(
         command=sys.executable,
-        args=["-m", "trustlayer.cli", "run", "--policy", "policies/demo.yaml", "--db", str(tmp_path / "a.db"),
+        args=["-m", "trustlayer.cli", "run", "--policy", "policies/demo.yaml", "--approval", "none", "--db", str(tmp_path / "a.db"),
               "--", sys.executable, "mock_servers/filesystem_server.py"],
         env={"SIDE_EFFECTS_LOG": str(side_effects), "PATH": "/usr/bin:/bin"},
     )

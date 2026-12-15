@@ -32,3 +32,23 @@ Works with both the stateless MCP 2026-07-28 protocol and the 2025-11-25 `initia
 uv run trustlayer pins list                    # pinned tools, with a diff for any that changed
 uv run trustlayer pins approve mailer send_email   # accept a reviewed change
 ```
+
+## Dashboard, approvals and the audit log
+
+```bash
+uv run trustlayer dashboard            # http://127.0.0.1:7420 : live feed, Approve / Deny
+uv run trustlayer verify               # recompute the audit log hash chain
+```
+
+Every proxy started with `trustlayer run` writes to the same `trustlayer.db`. A call that a
+`require_approval` rule holds appears on the dashboard and waits (up to the rule's `timeout_s`)
+until someone clicks Approve or Deny; nothing reaches the server meanwhile. Use
+`--approval none` to refuse such calls at once instead.
+
+Each decision record carries the SHA-256 of the previous one, so editing or deleting a past
+record breaks the chain and `trustlayer verify` names the first bad record. Records hold
+arguments with secrets redacted (`defaults.log_redact`, default: every `secrets.*` detector).
+
+The dashboard only answers on a loopback `Host`, needs a per-launch token for Approve/Deny,
+refuses foreign `Origin`s and cannot be framed, so a web page you visit cannot approve a call
+for you.

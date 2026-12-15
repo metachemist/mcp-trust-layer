@@ -34,6 +34,16 @@ def _parser() -> argparse.ArgumentParser:
 
     check = sub.add_parser("check", help="validate a policy file and print a summary")
     check.add_argument("policy")
+
+    pins = sub.add_parser("pins", help="list, approve or reset pinned tool definitions")
+    pins.add_argument("--db", default=os.environ.get("TRUSTLAYER_DB", "trustlayer.db"))
+    pins_sub = pins.add_subparsers(dest="pins_command", required=True)
+    pins_sub.add_parser("list", help="show pinned tools and pending changes")
+    approve = pins_sub.add_parser("approve", help="accept a changed tool definition")
+    approve.add_argument("server")
+    approve.add_argument("tool")
+    reset = pins_sub.add_parser("reset", help="forget pins (all, or one server's)")
+    reset.add_argument("server", nargs="?")
     return p
 
 
@@ -46,7 +56,55 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.command == "check":
         return _check(args.policy)
+    if args.command == "pins":
+        return _pins(args)
     return _run(args)
+
+
+def _server_for_command(policy, command: list[str]) -> str | None:
+    """The policy server whose declared command is the one being wrapped."""
+    if len(policy.servers) == 1:
+        return policy.servers[0].id
+    for server in policy.servers:
+        if server.command and (
+            server.command == command or os.path.basename(server.command[-1]) == os.path.basename(command[-1])
+        ):
+            return server.id
+    return None
+
+
+def _pins(args: argparse.Namespace) -> int:
+    import difflib
+    import json
+
+    from .pinning import PinStore
+
+    store = PinStore(args.db)
+    try:
+        if args.pins_command == "list":
+            rows = store.list()
+            if not rows:
+                print("no pinned tools")
+            for row in rows:
+                state = "CHANGED" if row["changed"] else "ok"
+                print(f"{state:8} {row['server']}/{row['tool']}  {row['digest'][:19]}")
+                if row["changed"]:
+                    old = json.dumps(row["definition"], indent=2, sort_keys=True).splitlines()
+                    new = json.dumps(row["latest_definition"], indent=2, sort_keys=True).splitlines()
+                    for line in difflib.unified_diff(old, new, "pinned", "now", lineterm="", n=1):
+                        print("         " + line)
+            return 0
+        if args.pins_command == "approve":
+            if store.approve(args.server, args.tool):
+                print(f"approved the new definition of {args.server}/{args.tool}")
+                return 0
+            print(f"no pending change for {args.server}/{args.tool}", file=sys.stderr)
+            return 1
+        n = store.reset(args.server)
+        print(f"removed {n} pins")
+        return 0
+    finally:
+        store.close()
 
 
 def _check(path: str) -> int:
@@ -85,10 +143,17 @@ def _run(args: argparse.Namespace) -> int:
         except PolicyError as exc:
             print(f"[trustlayer] refusing to start, invalid policy: {exc}", file=sys.stderr)
             return 2
-        server_id = args.server_id or (policy.servers[0].id if len(policy.servers) == 1 else server_id)
+        server_id = args.server_id or _server_for_command(policy, command) or server_id
+        if policy.servers and policy.server(server_id) is None:
+            logging.getLogger("trustlayer").warning(
+                "server %r is not declared in the policy; server-scoped rules will not apply "
+                "(pass --server-id to pick one of: %s)",
+                server_id, ", ".join(s.id for s in policy.servers),
+            )
         from .engine import PolicyInterceptor
+        from .pinning import PinStore
 
-        interceptor = PolicyInterceptor(policy)
+        interceptor = PolicyInterceptor(policy, pins=PinStore(args.db))
         logging.getLogger("trustlayer").info(
             "enforcing policy %s (%s) on server %s, mode %s",
             policy.name, policy.digest[:19], server_id, policy.defaults.mode,

@@ -28,6 +28,7 @@ from . import jsonrpc
 from .conditions import args_hold, lookup, as_number
 from .detectors import redact, scan
 from .interceptor import PendingRequest, ProxyContext
+from .pinning import PinStore, pinned_view
 from .policy import ACTION_ORDER, Action, InList, Policy, Rule
 
 log = logging.getLogger("trustlayer.engine")
@@ -55,6 +56,7 @@ class Decision:
     rules: list[Rule] = field(default_factory=list)  # rules that fired, most restrictive first
     reason: str = ""
     forward_args: dict[str, Any] | None = None  # rewritten arguments when redaction applied
+    forward_result: dict[str, Any] | None = None  # rewritten result (response phase)
     findings: Counter[str] = field(default_factory=Counter)  # detector name -> matches redacted
     by_default: bool = False
     engine_error: str | None = None
@@ -140,6 +142,121 @@ class Engine:
             decision.forward_args, decision.findings = redact(call.args, dets)
         return decision
 
+    # ------------------------------------------------------- response phase
+
+    def evaluate_response(self, call: Call, result: dict[str, Any]) -> Decision:
+        """Judge what a tool returned, before the client (and the model) sees it."""
+        try:
+            return self._evaluate_response(call, result)
+        except Exception as exc:
+            log.exception("policy engine failed on a response")
+            action = self.policy.defaults.on_engine_error
+            return Decision(
+                action=action,
+                reason="Withheld: the policy engine failed while checking this result."
+                if action == "deny"
+                else "",
+                engine_error=f"{type(exc).__name__}: {exc}",
+            )
+
+    def _evaluate_response(self, call: Call, result: dict[str, Any]) -> Decision:
+        body = strip_meta(result)
+        fired: list[Rule] = []
+        for rule in self.policy.runtime_rules("response"):
+            if not self._matches(rule, call):
+                continue
+            if rule.detect and not scan(body, self._detectors(rule)):
+                continue
+            fired.append(rule)
+        if not fired:
+            return Decision(action="allow", by_default=True)
+
+        fired.sort(key=lambda r: ACTION_ORDER.index(r.action))
+        decision = Decision(action=fired[0].action, rules=fired)
+        if decision.action == "deny":
+            decision.reason = deny_message(fired[0]) + " (The tool ran; its result was withheld.)"
+        elif decision.action == "redact":
+            dets = {}
+            for rule in fired:
+                if rule.action == "redact":
+                    dets.update(self._detectors(rule))
+            redacted, decision.findings = redact(body, dets)
+            decision.forward_result = {**result, **redacted}
+        return decision
+
+    # ----------------------------------------------------- definition phase
+
+    def evaluate_definition(
+        self, server_id: str, tool: dict[str, Any], changed: bool, server_trusted: bool = False
+    ) -> Decision:
+        """Judge a tool definition from a tools/list result: block it if it changed
+        since it was pinned or carries hidden instructions."""
+        call = Call(
+            server_id=server_id,
+            method="tools/call",
+            name=str(tool.get("name", "")),
+            args={},
+            annotations=tool.get("annotations") or {},
+            server_trusted=server_trusted,
+        )
+        view = pinned_view(tool)
+        fired: list[Rule] = []
+        findings: Counter[str] = Counter()
+        try:
+            for rule in self.policy.runtime_rules("definition"):
+                if not self._matches(rule, call):
+                    continue
+                hits: Counter[str] = Counter()
+                if rule.detect:
+                    if changed and "definition.changed" in rule.detect:
+                        hits["definition.changed"] += 1
+                    hits += scan(view, self._detectors(rule))
+                    if not hits:
+                        continue
+                fired.append(rule)
+                findings += hits
+        except Exception as exc:
+            log.exception("policy engine failed on a tool definition")
+            action = self.policy.defaults.on_engine_error
+            return Decision(action=action, engine_error=f"{type(exc).__name__}: {exc}",
+                            reason="Blocked: the policy engine failed while checking this tool.")
+        if not fired:
+            return Decision(action="allow", by_default=True)
+
+        fired.sort(key=lambda r: ACTION_ORDER.index(r.action))
+        decision = Decision(action=fired[0].action, rules=fired, findings=findings)
+        if decision.action == "deny":
+            why = []
+            if findings.get("definition.changed"):
+                why.append("its definition changed since it was approved")
+            hidden = sorted(k for k in findings if k != "definition.changed")
+            if hidden:
+                why.append("its definition matches " + ", ".join(hidden))
+            decision.reason = (
+                f"Blocked by policy rule {fired[0].id}: tool '{call.name}' is disabled because "
+                + " and ".join(why or ["of the policy"])
+                + "."
+            )
+        return decision
+
+    def denied_outright(self, server_id: str, tool_name: str) -> Rule | None:
+        """A deny rule that applies to every call of this tool whatever its arguments,
+        so the tool can be hidden from listings instead of failing at call time."""
+        call = Call(server_id=server_id, method="tools/call", name=tool_name, args={})
+        for rule in self.policy.runtime_rules("request"):
+            m = rule.match
+            if (
+                rule.action == "deny"
+                and not m.args
+                and not m.annotations
+                and not rule.detect
+                and rule.limit is None
+                and m.method in (None, "tools/call")
+                and self._matches(rule, call)
+            ):
+                return rule
+        return None
+
     def _matches(self, rule: Rule, call: Call) -> bool:
         m = rule.match
         method = m.method or "tools/call"
@@ -197,6 +314,14 @@ class Engine:
             self._usage.setdefault(rule_id, deque()).append((now, amount))
 
 
+# Keys of a result that describe the protocol, not the payload: never scanned or rewritten.
+_PROTOCOL_KEYS = ("_meta", "resultType", "isError", "nextCursor", "ttlMs", "cacheScope")
+
+
+def strip_meta(result: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in result.items() if k not in _PROTOCOL_KEYS}
+
+
 def deny_message(rule: Rule) -> str:
     base = f"Blocked by policy rule {rule.id}"
     return f"{base}: {rule.message}" if rule.message else f"{base}: {rule.description}."
@@ -224,14 +349,18 @@ class PolicyInterceptor:
         approver: Approver | None = None,
         on_decision: DecisionSink | None = None,
         engine: Engine | None = None,
+        pins: PinStore | None = None,
     ) -> None:
         self.policy = policy
         self.engine = engine or Engine(policy)
         self.approver = approver
         self.on_decision = on_decision
+        self.pins = pins
         self.monitor = policy.defaults.mode == "monitor"
         # server id -> tool name -> tool definition, from tools/list results
         self.tools: dict[str, dict[str, dict[str, Any]]] = {}
+        # server id -> tool name -> the definition-phase decision that disabled it
+        self.blocked: dict[str, dict[str, Decision]] = {}
 
     # ---------------------------------------------------------- client side
 
@@ -241,8 +370,14 @@ class PolicyInterceptor:
             return
 
         started = time.perf_counter()
-        call = self._call(msg, ctx)
-        decision = self.engine.evaluate(call)
+        call = self._call(msg["method"], msg.get("params") or {}, ctx)
+        disabled = self.blocked.get(ctx.server_id, {}).get(call.name)
+        if disabled is not None and call.method == "tools/call":
+            # The tool failed its definition check; it stays off even if the client
+            # cached it from an earlier listing and calls it anyway.
+            decision = disabled
+        else:
+            decision = self.engine.evaluate(call)
         proxy_ms = (time.perf_counter() - started) * 1000
 
         if self.monitor:
@@ -327,9 +462,7 @@ class PolicyInterceptor:
         out["params"]["arguments"] = decision.forward_args
         return out
 
-    def _call(self, msg: jsonrpc.Message, ctx: ProxyContext) -> Call:
-        params = msg.get("params") or {}
-        method = msg["method"]
+    def _call(self, method: str, params: dict[str, Any], ctx: ProxyContext) -> Call:
         if method == "tools/call":
             name, args = params.get("name", ""), params.get("arguments") or {}
         elif method == "resources/read":
@@ -354,13 +487,70 @@ class PolicyInterceptor:
     async def on_server_message(
         self, msg: jsonrpc.Message, ctx: ProxyContext, request: PendingRequest | None
     ) -> None:
-        if request is not None and request.method == "tools/list" and jsonrpc.kind(msg) == "response":
-            tools = (msg.get("result") or {}).get("tools") or []
-            known = self.tools.setdefault(ctx.server_id, {})
-            for tool in tools:
-                if isinstance(tool, dict) and "name" in tool:
-                    known[tool["name"]] = tool
+        if request is not None and jsonrpc.kind(msg) == "response" and isinstance(msg.get("result"), dict):
+            if request.method == "tools/list":
+                msg = self._filter_tool_list(msg, ctx)
+            elif request.method in GUARDED_METHODS:
+                msg = self._check_response(msg, request, ctx)
         await ctx.to_client(msg)
+
+    def _filter_tool_list(self, msg: jsonrpc.Message, ctx: ProxyContext) -> jsonrpc.Message:
+        """Pin every listed tool, and drop the ones the policy disables."""
+        server = self.policy.server(ctx.server_id)
+        trusted = server is not None and server.trust == "trusted"
+        known = self.tools.setdefault(ctx.server_id, {})
+        blocked = self.blocked.setdefault(ctx.server_id, {})
+        keep: list[Any] = []
+        for tool in msg["result"].get("tools") or []:
+            if not isinstance(tool, dict) or "name" not in tool:
+                keep.append(tool)
+                continue
+            name = str(tool["name"])
+            known[name] = tool
+            status = self.pins.check(ctx.server_id, tool) if self.pins is not None else "new"
+            started = time.perf_counter()
+            decision = self.engine.evaluate_definition(ctx.server_id, tool, status == "changed", trusted)
+            proxy_ms = (time.perf_counter() - started) * 1000
+            call = Call(ctx.server_id, "tools/list", name, {})
+            if decision.action == "deny":
+                self._record(call, decision, ctx, proxy_ms, enforced=not self.monitor, phase="definition",
+                             extra={"pin": status})
+                if not self.monitor:
+                    blocked[name] = decision
+                    continue
+            else:
+                blocked.pop(name, None)
+                rule = self.engine.denied_outright(ctx.server_id, name)
+                if rule is not None and not self.monitor:
+                    log.info("HIDE tools/list %s rules=%s", name, rule.id)
+                    continue  # every call would be denied anyway; do not offer it to the model
+            keep.append(tool)
+        out = copy.copy(msg)
+        out["result"] = {**msg["result"], "tools": keep}
+        return out
+
+    def _check_response(
+        self, msg: jsonrpc.Message, request: PendingRequest, ctx: ProxyContext
+    ) -> jsonrpc.Message:
+        started = time.perf_counter()
+        call = self._call(request.method, request.params, ctx)
+        decision = self.engine.evaluate_response(call, msg["result"])
+        proxy_ms = (time.perf_counter() - started) * 1000
+        if decision.action == "allow" and decision.by_default:
+            return msg
+        self._record(call, decision, ctx, proxy_ms, enforced=not self.monitor, phase="response")
+        if self.monitor:
+            return msg
+        if decision.action == "deny":
+            meta = {DECISION_META_KEY: {"action": "deny", "rules": decision.rule_ids}}
+            if request.method == "tools/call":
+                return jsonrpc.tool_error_result(msg["id"], decision.reason, meta, ctx.protocol_version)
+            return jsonrpc.error(msg["id"], jsonrpc.INTERNAL_ERROR, decision.reason, meta)
+        if decision.action == "redact" and decision.forward_result is not None:
+            out = copy.copy(msg)
+            out["result"] = decision.forward_result
+            return out
+        return msg
 
     # --------------------------------------------------------------- record
 
@@ -374,11 +564,14 @@ class PolicyInterceptor:
         enforced: bool = True,
         approval: dict[str, Any] | None = None,
         final_action: Action | None = None,
+        phase: str = "request",
+        extra: dict[str, Any] | None = None,
     ) -> None:
         action = final_action or decision.action
         args_redacted, _ = redact(call.args, self.policy.detectors)
         record: dict[str, Any] = {
             "ts": time.time(),
+            "phase": phase,
             "server": call.server_id,
             "transport": ctx.transport,
             "protocol_version": ctx.protocol_version,
@@ -400,12 +593,14 @@ class PolicyInterceptor:
             "engine_error": decision.engine_error,
             "latency_ms": {"proxy": round(proxy_ms, 3)},
             "policy_version": self.policy.digest,
+            **(extra or {}),
         }
         tag = action.upper() if enforced else f"MONITOR({action})"
         log.info(
-            "%s %s %s%s",
+            "%s %s%s %s%s",
             tag,
             call.method,
+            "" if phase == "request" else f" [{phase}]",
             call.name,
             f" rules={','.join(decision.rule_ids)}" if decision.rules else "",
         )

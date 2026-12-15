@@ -152,6 +152,10 @@ class Rule(_Strict):
             self.approval = Approval()
         if self.phase == "definition" and self.action not in ("deny", "allow"):
             raise ValueError("definition rules can only deny (hide/block the tool) or allow")
+        if self.phase == "response" and self.action == "require_approval":
+            raise ValueError("response rules can allow, deny or redact; the call already ran")
+        if "definition.changed" in self.detect and self.phase != "definition":
+            raise ValueError("'definition.changed' only applies to definition rules")
         if self.limit is not None and self.phase != "request":
             raise ValueError("limits apply to request rules only")
         return self

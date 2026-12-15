@@ -17,3 +17,18 @@ uv run pytest
 ```
 
 Works with both the stateless MCP 2026-07-28 protocol and the 2025-11-25 `initialize` handshake.
+
+## What the demo policy does
+
+`policies/demo.yaml` guards three mock servers in `mock_servers/` (filesystem, payments, mailer):
+
+| Phase | Example |
+|---|---|
+| Request | blocks `rm -rf`, reading `.env` / SSH keys, refunds over 500 USD, emailing key material; holds writes outside `./project`, refunds over 100 USD and external email for approval; caps refunds at 1,000 USD per hour |
+| Response | redacts AWS keys, private keys and passwords from tool results (`content` and `structuredContent`); cuts "ignore previous instructions" out of results |
+| Definition | pins every tool's description and schema; hides a tool that changes later (rug pull) or hides instructions in its definition (tool poisoning) |
+
+```bash
+uv run trustlayer pins list                    # pinned tools, with a diff for any that changed
+uv run trustlayer pins approve mailer send_email   # accept a reviewed change
+```

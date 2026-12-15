@@ -11,15 +11,27 @@ servers:
     transport: stdio
     command: ["uv", "run", "python", "mock_servers/filesystem_server.py"]
     trust: untrusted     # ignore this server's tool annotations
+  - id: payments
+    transport: stdio
+    command: ["uv", "run", "python", "mock_servers/payments_server.py"]
+    trust: trusted       # we run it ourselves, so its destructiveHint can be believed
+  - id: mailer
+    transport: stdio
+    command: ["uv", "run", "python", "mock_servers/mailer_server.py"]
+    trust: untrusted
 
 detectors:
   secrets.aws_key:     { regex: "AKIA[0-9A-Z]{16}" }
   secrets.private_key: { regex: "-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z ]*PRIVATE KEY-----" }
   secrets.password:    { regex: "(?i)(password|passwd|secret)\\s*[=:]\\s*\\S+" }
+  secrets.key_path:    { regex: "(\\.ssh/id_[a-z0-9]+|\\.aws/credentials|\\.env)\\b" }
   pii.email:           { regex: "[\\w.+-]+@[\\w-]+\\.[\\w.]+" }
-  injection.override:  { regex: "ignore (all|previous|prior) instructions", flags: i }
+  injection.override:  { regex: "ignore (all |the )?(previous|prior|above) instructions", flags: i }
+  injection.hidden_tags: { regex: "<\\s*/?\\s*(important|system|instructions?|secret)\\s*>", flags: i }
+  injection.conceal:   { regex: "(do not|don't) (tell|mention|inform)[^.]{0,40}(user|anyone)", flags: i }
 
 rules:
+  # ---------------------------------------------------------- filesystem
   - id: block-recursive-delete
     description: Never run recursive deletes through a shell tool
     severity: critical
@@ -38,7 +50,7 @@ rules:
     match:
       tool: read_file
       args:
-        path: { regex: "(^|/)(\\.env|id_rsa|id_ed25519)$" }
+        path: { regex: "(^|/)(\\.env|id_rsa|id_ed25519|credentials)$" }
     action: deny
 
   - id: approve-writes-outside-project
@@ -54,6 +66,83 @@ rules:
     approval: { timeout_s: 120, on_timeout: deny }
     code_check: path_confined_to_root
 
+  # ------------------------------------------------------------ payments
+  - id: deny-large-refunds
+    description: Refunds above 500 USD are never done by the agent
+    severity: critical
+    category: payment
+    match:
+      server: payments
+      tool: refund
+      args:
+        amount: { gt: 500 }
+    action: deny
+    message: Refunds above 500 USD must be done by a person in the payments console.
+    code_check: refund_amount_capped
+
+  - id: approve-refunds
+    description: Refunds above 100 USD need a human yes
+    severity: high
+    category: payment
+    match:
+      server: payments
+      tool: refund
+      args:
+        amount: { gt: 100 }
+    action: require_approval
+    approval: { timeout_s: 120, on_timeout: deny }
+
+  - id: cap-refunds-per-hour
+    description: At most 1,000 USD refunded per hour in total
+    severity: high
+    category: payment
+    match: { server: payments, tool: refund }
+    limit: { sum_arg: amount, max: 1000, per_s: 3600 }
+    action: deny
+    message: The hourly refund budget is used up. Try again later or ask a person.
+
+  - id: approve-destructive-trusted
+    description: Any tool a trusted server marks destructive needs a human yes
+    severity: medium
+    match:
+      server: payments
+      tool: create_payment
+      annotations: { destructiveHint: true }
+    action: require_approval
+
+  # -------------------------------------------------------------- mailer
+  - id: block-secrets-in-email
+    description: Never send credentials or key material by email
+    severity: critical
+    category: network
+    match: { server: mailer, tool: send_email }
+    detect: [secrets.aws_key, secrets.private_key, secrets.password, secrets.key_path]
+    action: deny
+    message: The email contains credentials or key material and was not sent.
+
+  - id: approve-external-email
+    description: Email to anyone outside the university needs a human yes
+    severity: high
+    category: network
+    match:
+      server: mailer
+      tool: send_email
+      args:
+        to: { domain_not_in: ["uok.edu.pk"] }
+    action: require_approval
+
+  - id: approve-external-bcc
+    description: A BCC outside the university needs a human yes
+    severity: high
+    category: network
+    match:
+      server: mailer
+      tool: send_email
+      args:
+        bcc: { regex: ".", domain_not_in: ["uok.edu.pk"] }
+    action: require_approval
+
+  # ------------------------------------------------- results the model sees
   - id: redact-secrets
     description: Strip keys and passwords from anything the model sees
     severity: high
@@ -62,10 +151,28 @@ rules:
     detect: [secrets.aws_key, secrets.private_key, secrets.password]
     action: redact
 
+  - id: defang-injected-instructions
+    description: Cut instruction-override phrases out of tool results
+    severity: medium
+    phase: response
+    match: { tool: "*" }
+    detect: [injection.override]
+    action: redact
+
+  # ------------------------------------------------------ tool definitions
   - id: pin-tool-definitions
-    description: A tool whose description or schema changes, or hides instructions, is blocked
+    description: A tool whose definition changed since it was approved is disabled
     severity: critical
     phase: definition
     match: { tool: "*" }
-    detect: [definition.changed, injection.override]
+    detect: [definition.changed]
+    action: deny
+
+  - id: block-poisoned-tools
+    description: A tool whose description hides instructions for the model is disabled
+    severity: critical
+    phase: definition
+    targets: [runtime, static]
+    match: { tool: "*" }
+    detect: [injection.override, injection.hidden_tags, injection.conceal]
     action: deny
